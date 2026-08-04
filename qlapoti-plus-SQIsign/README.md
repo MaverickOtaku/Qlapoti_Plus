@@ -71,7 +71,25 @@ bash scripts/bench_original_vs_full6.sh --iterations 300 --levels lvl1,lvl3,lvl5
 bash scripts/bench_original_vs_full6.sh --iterations 300 --levels lvl1,lvl3,lvl5 --build-type broadwell
 ```
 
-To repeat both configurations five times:
+### Expected results
+
+The exact cycle counts depend on the processor, compiler, operating system,
+and CPU-frequency settings. The following speedup factors were measured on
+the platform used for the paper; the factors are computed as
+`Baseline / Optimized`.
+
+| Level | Build | Qlapoti | KeyGen | Sign | Verify |
+|------:|:------|--------:|-------:|-----:|-------:|
+| 1 | Reference | 1.51x | 1.17x | 1.16x | 1.01x |
+| 3 | Reference | 3.93x | 1.64x | 1.60x | 1.00x |
+| 5 | Reference | 2.95x | 1.31x | 1.27x | 1.00x |
+| 1 | Broadwell | 1.71x | 1.22x | 1.19x | 1.00x |
+| 3 | Broadwell | 4.54x | 2.05x | 1.79x | 0.99x |
+| 5 | Broadwell | 3.28x | 1.37x | 1.35x | 1.00x |
+
+
+### Repeated measurements
+
 
 ```bash
 for i in 1 2 3 4 5; do
@@ -113,3 +131,22 @@ After building manually, a single benchmark binary can be run, for example, as:
 ```bash
 ./build-ref/src/id2iso/ref/lvl5/test/sqisign_id2iso_benchmark_qlapoti_normeq_lvl5 --iterations=300
 ```
+## Upstream sources
+
+This implementation builds on the following public repositories:
+
+- [Qlapoti](https://github.com/KULeuven-COSIC/Qlapoti), containing the SageMath
+  and C implementations of Qlapoti (accessed June 1, 2026).
+- [SQIsign](https://github.com/SQIsign/the-sqisign), containing the official
+  SQIsign implementation (accessed June 1, 2026).
+
+The corresponding upstream licensing and attribution files are retained in
+this repository.
+
+## Upstream licensing
+
+This repository retains the licensing and attribution files distributed
+with the upstream SQIsign implementation and its third-party components.
+See `SQIsign_LICENSE`, `SQIsign_NOTICE`, and `SQIsign_COPYING.LGPL` for details.
+
+
