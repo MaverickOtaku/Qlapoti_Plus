@@ -57,6 +57,57 @@ sqisign_bench_qlapoti_calls(void)
 
 #define DEBUG_PRINTS 1
 
+#if defined(QLAPOTI_Plus_ENABLE_FAST_INVERSION) && defined(QLAPOTI_Plus_ENABLE_FAST_NORMALIZATION)
+static unsigned long
+qlapoti_gcd_ui(unsigned long a, unsigned long b)
+{
+    while (b) {
+        unsigned long t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+static unsigned long
+qlapoti_invmod_ui(unsigned long a, unsigned long m)
+{
+    long t = 0, new_t = 1;
+    unsigned long r = m, new_r = a;
+    assert(m <= 0x7fffffffUL);
+    while (new_r) {
+        unsigned long q = r / new_r, tmp_r = r - q * new_r;
+        long tmp_t = t - (long)q * new_t;
+        r = new_r;
+        new_r = tmp_r;
+        t = new_t;
+        new_t = tmp_t;
+    }
+    assert(r == 1);
+    if (t < 0) t += (long)m;
+    return (unsigned long)t;
+}
+
+static inline void
+qlapoti_next_coprime_inverse(ibz_t *lam, ibz_t *inv_lam, ibz_t *q, const ibz_t *n)
+{
+    assert(mpz_fits_ulong_p(*lam));
+    unsigned long l = mpz_get_ui(*lam) + 1, rem;
+    do {
+        rem = mpz_tdiv_q_ui(*q, *n, l);
+        if (qlapoti_gcd_ui(rem, l) == 1) break;
+        l++;
+    } while (1);
+
+    unsigned long t = qlapoti_invmod_ui(rem, l);
+    unsigned long k = l - t;
+    unsigned long h = (1 + k * rem) / l;
+    mpz_set_ui(*lam, l);
+    mpz_mul_ui(*inv_lam, *q, k);
+    mpz_add_ui(*inv_lam, *inv_lam, h);
+}
+#endif
+
 void
 quat_lideal_shortest_equivalent(quat_left_ideal_t *equiv,
                                 quat_alg_elem_t *elem,
@@ -790,6 +841,11 @@ quat_qlapoti(quat_alg_elem_t *mu1,
                 assert(ibz_is_one(&b_alpha));
                 ibz_set(&lam, 1);
             } else {
+#if defined(QLAPOTI_Plus_ENABLE_FAST_INVERSION) && defined(QLAPOTI_Plus_ENABLE_FAST_NORMALIZATION)
+                // Find the next coprime small lambda and compute lambda^{-1} mod n
+                // in the same machine-word fast path.
+                qlapoti_next_coprime_inverse(&lam, &inv_lam, &norm_n, &n);
+#else
                 ibz_add(&lam, &lam, &ibz_const_one);
 #ifdef QLAPOTI_Plus_ENABLE_FAST_NORMALIZATION
                 // Submission patch: original incremental update kept for comparison.
@@ -808,6 +864,7 @@ quat_qlapoti(quat_alg_elem_t *mu1,
 #endif
                     ibz_gcd(&b_alpha, &(small.norm), &lam);
                 }
+#endif
 #ifdef QLAPOTI_Plus_ENABLE_FAST_NORMALIZATION
                 // The CVP stage uses only the first two scaled coefficients.
                 // Delay rebuilding all four alpha coordinates until a
@@ -892,7 +949,19 @@ quat_qlapoti(quat_alg_elem_t *mu1,
             if (alpha_was_new) {
                 ibz_copy(&tmp, &inv_base_a_alpha);
             } else {
-                ibz_invmod(&inv_lam, &lam, &n);
+#ifndef QLAPOTI_Plus_ENABLE_FAST_NORMALIZATION
+                // Fallback when fast normalization is disabled: small-denominator inversion.
+                ibz_div(&norm_n, &norm_d, &n, &lam);
+                UNUSED int invertible = ibz_invmod(&x, &norm_d, &lam);
+                assert(invertible);
+                ibz_sub(&x, &lam, &x);
+                ibz_mul(&inv_lam, &x, &norm_d);
+                ibz_add(&inv_lam, &inv_lam, &ibz_const_one);
+                ibz_div(&inv_lam, &norm_d, &inv_lam, &lam);
+                assert(ibz_is_zero(&norm_d));
+                ibz_mul(&norm_d, &x, &norm_n);
+                ibz_add(&inv_lam, &inv_lam, &norm_d);
+#endif
                 ibz_mul(&tmp, &inv_base_a_alpha, &inv_lam);
                 ibz_mod(&tmp, &tmp, &n);
             }
