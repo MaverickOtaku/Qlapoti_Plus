@@ -80,12 +80,12 @@ the platform used for the paper; the factors are computed as
 
 | Level | Build | Qlapoti | KeyGen | Sign | Verify |
 |------:|:------|--------:|-------:|-----:|-------:|
-| 1 | Reference | 1.51x | 1.17x | 1.16x | 1.01x |
-| 3 | Reference | 3.93x | 1.64x | 1.60x | 1.00x |
-| 5 | Reference | 2.95x | 1.31x | 1.27x | 1.00x |
-| 1 | Broadwell | 1.71x | 1.22x | 1.19x | 1.00x |
-| 3 | Broadwell | 4.54x | 2.05x | 1.79x | 0.99x |
-| 5 | Broadwell | 3.28x | 1.37x | 1.35x | 1.00x |
+| 1 | Reference | Xx | Xx | Xx | Xx |
+| 3 | Reference | Xx | Xx | Xx | Xx |
+| 5 | Reference | Xx | Xx | Xx | Xx |
+| 1 | Broadwell | Xx | Xx | Xx | Xx |
+| 3 | Broadwell | Xx | Xx | Xx | Xx |
+| 5 | Broadwell | Xx | Xx | Xx | Xx |
 
 
 ### Repeated measurements
@@ -148,5 +148,4 @@ this repository.
 This repository retains the licensing and attribution files distributed
 with the upstream SQIsign implementation and its third-party components.
 See `SQIsign_LICENSE`, `SQIsign_NOTICE`, and `SQIsign_COPYING.LGPL` for details.
-
 

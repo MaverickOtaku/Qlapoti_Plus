@@ -762,6 +762,10 @@ quat_qlapoti(quat_alg_elem_t *mu1,
     ibz_vec_2_t v_target, v_close, v_diff;
     ibz_t n, m, norm_n, norm_d, a_alpha, b_alpha, x, T, alpha0norm, psqrt;
     ibz_t base_a_alpha, base_b_alpha, inv_base_a_alpha, inv_lam;
+    ibz_t m_lambda2_coeff;
+#ifdef QLAPOTI_Plus_ENABLE_FAST_INVERSION
+    ibz_t target_inv_coeff, target_lambda_coeff;
+#endif
     ibz_t tmp, lam, two_e, L_det;
 #if QLAPOTI_Plus_CVP_ROUNDING_WORKSPACE_OPT
     ibz_t rounded_div_remainder, abs_L_det;
@@ -797,6 +801,11 @@ quat_qlapoti(quat_alg_elem_t *mu1,
     ibz_init(&base_b_alpha);
     ibz_init(&inv_base_a_alpha);
     ibz_init(&inv_lam);
+    ibz_init(&m_lambda2_coeff);
+#ifdef QLAPOTI_Plus_ENABLE_FAST_INVERSION
+    ibz_init(&target_inv_coeff);
+    ibz_init(&target_lambda_coeff);
+#endif
     ibz_init(&alpha0norm);
     ibz_init(&psqrt);
     ibz_mat_4x4_init(&gram);
@@ -840,6 +849,7 @@ quat_qlapoti(quat_alg_elem_t *mu1,
                 quat_alg_norm(&alpha0norm, &b_alpha, &alpha_0, alg);
                 assert(ibz_is_one(&b_alpha));
                 ibz_set(&lam, 1);
+                ibz_set(&inv_lam, 1);
             } else {
 #if defined(QLAPOTI_Plus_ENABLE_FAST_INVERSION) && defined(QLAPOTI_Plus_ENABLE_FAST_NORMALIZATION)
                 // Find the next coprime small lambda and compute lambda^{-1} mod n
@@ -892,11 +902,14 @@ quat_qlapoti(quat_alg_elem_t *mu1,
         // 2^e-(2norm(alpha0)lam^2)/n
         SQISIGN_HOTSPOT_DECL(hs_compute_m);
         {
-            ibz_add(&norm_n, &alpha0norm, &alpha0norm);
+            /* 2*Norm(alpha_0)/n is invariant while lambda varies. */
+            if (alpha_was_new) {
+                ibz_add(&norm_n, &alpha0norm, &alpha0norm);
+                ibz_div_floor(&m_lambda2_coeff, &norm_d, &norm_n, &n);
+                assert(ibz_is_zero(&norm_d));
+            }
             ibz_mul(&norm_d, &lam, &lam);
-            ibz_mul(&norm_n, &norm_n, &norm_d);
-            ibz_div_floor(&norm_n, &norm_d, &norm_n, &n);
-            assert(ibz_is_zero(&norm_d));
+            ibz_mul(&norm_n, &m_lambda2_coeff, &norm_d);
             ibz_sub(&m, &two_e, &norm_n);
             // Discard bad alphas directly: this case should never happen
             if (ibz_cmp(&m, &ibz_const_zero) < 0) {
@@ -943,14 +956,9 @@ quat_qlapoti(quat_alg_elem_t *mu1,
             // #A + (2*b_alpha/2*a_alpha)B = M/(2*a_alpha) (mod N)
             // x = ZZ(Z_N(2*b_alpha)*(Z_N(2*a_alpha)**-1))
 #ifdef QLAPOTI_Plus_ENABLE_FAST_INVERSION
-            // Submission patch: original inverse kept for comparison.
-            // ibz_invmod(&tmp, &a_alpha, &n);
-            // Submission patch: use inv(lam * base_a_alpha) = inv(base_a_alpha) * inv(lam).
-            if (alpha_was_new) {
-                ibz_copy(&tmp, &inv_base_a_alpha);
-            } else {
 #ifndef QLAPOTI_Plus_ENABLE_FAST_NORMALIZATION
-                // Fallback when fast normalization is disabled: small-denominator inversion.
+            if (!alpha_was_new) {
+                /* Fallback when lambda was advanced by the generic path. */
                 ibz_div(&norm_n, &norm_d, &n, &lam);
                 UNUSED int invertible = ibz_invmod(&x, &norm_d, &lam);
                 assert(invertible);
@@ -961,16 +969,35 @@ quat_qlapoti(quat_alg_elem_t *mu1,
                 assert(ibz_is_zero(&norm_d));
                 ibz_mul(&norm_d, &x, &norm_n);
                 ibz_add(&inv_lam, &inv_lam, &norm_d);
-#endif
-                ibz_mul(&tmp, &inv_base_a_alpha, &inv_lam);
-                ibz_mod(&tmp, &tmp, &n);
             }
+#endif
+            /*
+             * With m = E-c*lambda^2 and
+             * inv(a_alpha) = inv(base_a_alpha)*inv(lambda),
+             * T = inv(base_a_alpha)*(E*inv(lambda)-c*lambda) mod n.
+             * Hoist the two invariant coefficients for the whole lambda run.
+             */
+            if (alpha_was_new) {
+                ibz_mul(&target_inv_coeff, &inv_base_a_alpha, &two_e);
+                ibz_mod(&target_inv_coeff, &target_inv_coeff, &n);
+                ibz_mul(&target_lambda_coeff, &inv_base_a_alpha, &m_lambda2_coeff);
+                ibz_mod(&target_lambda_coeff, &target_lambda_coeff, &n);
+                /* The one-time lattice construction still needs inv(a_alpha). */
+                ibz_copy(&tmp, &inv_base_a_alpha);
+            }
+            ibz_mul(&T, &target_inv_coeff, &inv_lam);
+            if (mpz_fits_ulong_p(lam)) {
+                mpz_submul_ui(T, target_lambda_coeff, mpz_get_ui(lam));
+            } else {
+                ibz_mul(&norm_d, &target_lambda_coeff, &lam);
+                ibz_sub(&T, &T, &norm_d);
+            }
+            ibz_mod(&T, &T, &n);
 #else
             ibz_invmod(&tmp, &a_alpha, &n);
-#endif
-            // T = ZZ(Z_N(M)*Z_N(2*a_alpha)**-1)
             ibz_mul(&T, &tmp, &m);
             ibz_mod(&T, &T, &n);
+#endif
             // v = vector(ZZ, [-T, 0])
             ibz_set(&(v_target[1]), 0);
             ibz_neg(&(v_target[0]), &T);
@@ -1373,6 +1400,11 @@ quat_qlapoti(quat_alg_elem_t *mu1,
         ibz_finalize(&base_b_alpha);
         ibz_finalize(&inv_base_a_alpha);
         ibz_finalize(&inv_lam);
+        ibz_finalize(&m_lambda2_coeff);
+#ifdef QLAPOTI_Plus_ENABLE_FAST_INVERSION
+        ibz_finalize(&target_inv_coeff);
+        ibz_finalize(&target_lambda_coeff);
+#endif
         ibz_finalize(&alpha0norm);
         ibz_finalize(&psqrt);
         ibz_finalize(&L_det);
