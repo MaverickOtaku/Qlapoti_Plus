@@ -1,0 +1,253 @@
+--- a/qlapoti.c
++++ b/qlapoti.c
+@@ -4,6 +4,66 @@
+ // get shortest equivalent ideal
+ 
+ #define DEBUG_PRINTS 1
++
++
++/* Fast common path for an odd machine-word lambda modulo a large modulus.
++ * Returns 1 and writes the inverse if coprime, 0 if not coprime, and -1
++ * when lambda is too large for the guarded word path. */
++static unsigned long
++qlapoty_gcd_ui(unsigned long a, unsigned long b)
++{
++    while (b != 0) {
++        const unsigned long t = a % b;
++        a = b;
++        b = t;
++    }
++    return a;
++}
++
++static unsigned long
++qlapoty_invmod_ui(unsigned long a, unsigned long m)
++{
++    int64_t t = 0, new_t = 1;
++    unsigned long r = m, new_r = a;
++    assert(m <= 0x7fffffffUL);
++    while (new_r != 0) {
++        const unsigned long q = r / new_r;
++        const unsigned long tmp_r = r - q * new_r;
++        const int64_t tmp_t = t - (int64_t)q * new_t;
++        r = new_r;
++        new_r = tmp_r;
++        t = new_t;
++        new_t = tmp_t;
++    }
++    assert(r == 1);
++    if (t < 0)
++        t += (int64_t)m;
++    return (unsigned long)t;
++}
++
++static int
++qlapoty_small_coprime_inverse(ibz_t *inverse,
++                              ibz_t *quotient,
++                              const ibz_t *lambda,
++                              const ibz_t *modulus)
++{
++    if (!mpz_fits_ulong_p(*lambda))
++        return -1;
++    const unsigned long l = mpz_get_ui(*lambda);
++    if (l == 0 || l > 0x7fffffffUL)
++        return -1;
++    const unsigned long rem = mpz_tdiv_q_ui(*quotient, *modulus, l);
++    if (qlapoty_gcd_ui(rem, l) != 1)
++        return 0;
++
++    const unsigned long t = qlapoty_invmod_ui(rem, l);
++    const unsigned long k = l - t;
++    const uint64_t h_numerator = 1ULL + (uint64_t)k * (uint64_t)rem;
++    const unsigned long h = (unsigned long)(h_numerator / l);
++    mpz_mul_ui(*inverse, *quotient, k);
++    mpz_add_ui(*inverse, *inverse, h);
++    return 1;
++}
+ 
+ void
+ quat_lideal_shortest_equivalent(quat_left_ideal_t *equiv,
+@@ -119,6 +179,43 @@
+     ibz_finalize(&r);
+     ibz_finalize(&sign_q);
+     ibz_finalize(&abs_b);
++}
++
++static void
++qlapoty_rounded_div_with_workspace(ibz_t *q,
++                                    const ibz_t *a,
++                                    const ibz_t *b,
++                                    const ibz_t *abs_b,
++                                    ibz_t *remainder)
++{
++    const int quotient_is_negative =
++        (ibz_cmp(a, &ibz_const_zero) < 0) != (ibz_cmp(b, &ibz_const_zero) < 0);
++    ibz_div(q, remainder, a, b);
++    ibz_abs(remainder, remainder);
++    ibz_add(remainder, remainder, remainder);
++    if (ibz_cmp(remainder, abs_b) > 0) {
++        if (quotient_is_negative)
++            ibz_sub(q, q, &ibz_const_one);
++        else
++            ibz_add(q, q, &ibz_const_one);
++    }
++}
++
++static void
++qlapoty_mat_2x2_eval_with_workspace(ibz_vec_2_t *res,
++                                     const ibz_mat_2x2_t *mat,
++                                     const ibz_vec_2_t *vec,
++                                     ibz_t *prod,
++                                     ibz_vec_2_t *matvec)
++{
++    ibz_mul(&(*matvec)[0], &(*mat)[0][0], &(*vec)[0]);
++    ibz_mul(prod, &(*mat)[0][1], &(*vec)[1]);
++    ibz_add(&(*matvec)[0], &(*matvec)[0], prod);
++    ibz_mul(&(*matvec)[1], &(*mat)[1][0], &(*vec)[0]);
++    ibz_mul(prod, &(*mat)[1][1], &(*vec)[1]);
++    ibz_add(&(*matvec)[1], &(*matvec)[1], prod);
++    ibz_copy(&(*res)[0], &(*matvec)[0]);
++    ibz_copy(&(*res)[1], &(*matvec)[1]);
+ }
+ 
+ int
+@@ -1397,8 +1494,9 @@
+                       const ibz_t *twoe)
+ {
+     int found = 0;
+-    ibz_t lambda, lambdainv, k, tmp, rtwo, twoemdN, twoN, quadN, sum, z, bound, Rdet, deltaN;
+-    ibz_vec_2_t target, target0, targetl;
++    ibz_t lambda, lambdainv, small_q, k, tmp, rtwo, twoemdN, twoN, quadN, sum, z, bound, Rdet, deltaN;
++    ibz_t round_remainder, abs_Rdet, mat_prod;
++    ibz_vec_2_t target, target0, targetl, target_inv_coeff, target_lambda_coeff, matvec;
+     ibz_mat_2x2_t R, Rinv;
+     ibz_init(&k);
+     ibz_init(&Rdet);
+@@ -1410,12 +1508,19 @@
+     ibz_init(&twoemdN);
+     ibz_init(&lambda);
+     ibz_init(&lambdainv);
++    ibz_init(&small_q);
+     ibz_init(&z);
+     ibz_init(&deltaN);
+     ibz_init(&bound);
++    ibz_init(&round_remainder);
++    ibz_init(&abs_Rdet);
++    ibz_init(&mat_prod);
+     ibz_vec_2_init(&target);
+     ibz_vec_2_init(&target0);
+     ibz_vec_2_init(&targetl);
++    ibz_vec_2_init(&target_inv_coeff);
++    ibz_vec_2_init(&target_lambda_coeff);
++    ibz_vec_2_init(&matvec);
+     ibz_mat_2x2_init(&R);
+     ibz_mat_2x2_init(&Rinv);
+     // Delta seems opposite to note, check what is right
+@@ -1425,6 +1530,7 @@
+     // setup lattices
+     quat_qlapoty_get_short_basis(&R, &target0, st0, alpha0, N);
+     ibz_mat_2x2_inv_with_det_as_denom(&Rinv, &Rdet, &R);
++    ibz_abs(&abs_Rdet, &Rdet);
+     ibz_neg(&target0[0], &target0[0]);
+     ibz_neg(&target0[1], &target0[1]);
+ 
+@@ -1434,35 +1540,58 @@
+     ibz_sub(&twoemdN, twoe, &deltaN); // 2^e - delta N
+     ibz_add(&twoN, N, N);             // 2N
+     ibz_add(&quadN, &twoN, &twoN);    // 4N
++    // Expand -target0*(C/lambda - 2r*lambda) modulo 4N once:
++    // targetl = target_inv_coeff*lambda^{-1} + target_lambda_coeff*lambda.
++    for (int i = 0; i < 2; i++) {
++        ibz_mul(&target_inv_coeff[i], &target0[i], &twoemdN);
++        ibz_neg(&target_inv_coeff[i], &target_inv_coeff[i]);
++        ibz_mod(&target_inv_coeff[i], &target_inv_coeff[i], &quadN);
++        ibz_mul(&target_lambda_coeff[i], &target0[i], &rtwo);
++        ibz_mod(&target_lambda_coeff[i], &target_lambda_coeff[i], &quadN);
++    }
+     ibz_div(&bound, &z, twoe, r);
+     ibz_sqrt_floor(&bound, &bound);
+ 
+     while (ibz_cmp(&lambda, &bound) <= 0) {
+         // get lambda
+         ibz_add(&lambda, &lambda, &ibz_const_two);
+-        ibz_gcd(&tmp, &lambda, &quadN);
+-        if (!ibz_is_one(&tmp))
++        const int small_inverse = qlapoty_small_coprime_inverse(&lambdainv, &small_q, &lambda, &quadN);
++        if (small_inverse == 0)
+             continue;
++        if (small_inverse < 0) {
++            ibz_gcd(&tmp, &lambda, &quadN);
++            if (!ibz_is_one(&tmp))
++                continue;
++            ibz_invmod(&lambdainv, &lambda, &quadN);
++        }
+         // get s,t
+         ibz_mul(&tmp, &rtwo, &lambda); // tmp = 2 r lambda
+         ibz_mul(&tmp, &tmp, &lambda);  // tmp = 2 r lambda^2
+         ibz_sub(&sum, &twoemdN, &tmp); // sum = 2^e-deltaN-2 r lambda^2
+ 
+-        ibz_invmod(&lambdainv, &lambda, &quadN); //  sum = (2^e -deltaN -2r lambda^2 )
+-        ibz_mul(&tmp, &sum, &lambdainv);         // tmp =  (2^e -deltaN -2r lambda^2 )(lambda)^{-1})
+-        ibz_mod(&tmp, &tmp, &quadN);             // tmp = (2^e -deltaN -2r lambda^2 )lambdainv mod 4N
+-        ibz_mul(&targetl[0], &target0[0], &tmp); // -targetl target0 tmp
+-        ibz_mul(&targetl[1], &target0[1], &tmp);
+-        ibz_neg(&targetl[0], &targetl[0]);
+-        ibz_neg(&targetl[1], &targetl[1]);
+-        ibz_mod(&targetl[0], &targetl[0], &quadN);
+-        ibz_mod(&targetl[1], &targetl[1], &quadN);
+-        ibz_mat_2x2_eval(&target, &Rinv, &targetl);
+-        // inv is actually Rinv * 2N (matrix determinant), since it is integer.
+-        // So divide and round
+-        ibz_rounded_div(&target[0], &target[0], &Rdet);
+-        ibz_rounded_div(&target[1], &target[1], &Rdet);
+-        ibz_mat_2x2_eval(&target, &R, &target);
++        // Algebraically expanded target computation. In the guarded common
++        // path lambda is a word, so the second product is a big-by-word addmul.
++        if (mpz_fits_ulong_p(lambda)) {
++            const unsigned long lambda_word = mpz_get_ui(lambda);
++            for (int i = 0; i < 2; i++) {
++                ibz_mul(&targetl[i], &target_inv_coeff[i], &lambdainv);
++                mpz_addmul_ui(targetl[i], target_lambda_coeff[i], lambda_word);
++                ibz_mod(&targetl[i], &targetl[i], &quadN);
++            }
++        } else {
++            for (int i = 0; i < 2; i++) {
++                ibz_mul(&targetl[i], &target_inv_coeff[i], &lambdainv);
++                ibz_mul(&tmp, &target_lambda_coeff[i], &lambda);
++                ibz_add(&targetl[i], &targetl[i], &tmp);
++                ibz_mod(&targetl[i], &targetl[i], &quadN);
++            }
++        }
++        qlapoty_mat_2x2_eval_with_workspace(&target, &Rinv, &targetl, &mat_prod, &matvec);
++        // Rinv is scaled by det(R), so divide and round while reusing
++        // loop-lifetime workspaces.
++        qlapoty_rounded_div_with_workspace(&target[0], &target[0], &Rdet, &abs_Rdet, &round_remainder);
++        qlapoty_rounded_div_with_workspace(&target[1], &target[1], &Rdet, &abs_Rdet, &round_remainder);
++        qlapoty_mat_2x2_eval_with_workspace(&target, &R, &target, &mat_prod, &matvec);
+         ibz_sub(&target[0], &targetl[0], &target[0]);
+         ibz_sub(&target[1], &targetl[1], &target[1]);
+ 
+@@ -1590,6 +1719,7 @@
+     ibz_finalize(&sum);
+     ibz_finalize(&lambda);
+     ibz_finalize(&lambdainv);
++    ibz_finalize(&small_q);
+     ibz_finalize(&z);
+     ibz_finalize(&rtwo);
+     ibz_finalize(&twoN);
+@@ -1597,9 +1727,15 @@
+     ibz_finalize(&twoemdN);
+     ibz_finalize(&bound);
+     ibz_finalize(&deltaN);
++    ibz_finalize(&round_remainder);
++    ibz_finalize(&abs_Rdet);
++    ibz_finalize(&mat_prod);
+     ibz_vec_2_finalize(&target);
+     ibz_vec_2_finalize(&target0);
+     ibz_vec_2_finalize(&targetl);
++    ibz_vec_2_finalize(&target_inv_coeff);
++    ibz_vec_2_finalize(&target_lambda_coeff);
++    ibz_vec_2_finalize(&matvec);
+     ibz_mat_2x2_finalize(&R);
+     ibz_mat_2x2_finalize(&Rinv);
+     return (found);
